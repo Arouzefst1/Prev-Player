@@ -25,12 +25,13 @@ import {
   initMpv, subscribeMpv, mpvLoad, mpvSetPaused, mpvSeekAbsolute, mpvSetVolume,
   mpvSetMuted, mpvSetSpeed, mpvSetLoop, mpvAddSubtitle, mpvSetSubtitleVisible,
   mpvSetAudioTrack, mpvSetSubtitleTrack, mpvFetchVideoAspect, mpvGetDuration,
+  mpvTogglePause, mpvPausedNow, mpvScreenshot,
   type MpvState, type MpvTrack,
 } from '../mpv';
 import { settingsStore, useSettings } from '../settings';
 import { releaseFrames } from '../frames';
 import { prefetchPreviews } from './SeekPreview';
-import { actionFor, useShortcutKey } from '../shortcuts';
+import { actionFor, useShortcutKey, withKey } from '../shortcuts';
 import { isForcedTrack } from '../tracks';
 import { probeDisc, discName, type DiscInfo } from '../disc';
 
@@ -110,8 +111,9 @@ interface VideoPlayerProps {
   onVideoRef?: (el: HTMLVideoElement | null) => void;
   // Go back to home screen (Fix #5)
   onGoHome?: () => void;
-  // Background download progress (from "Watch now") → shows an in-player ring.
-  downloadProgress?: { bytes: number; total: number } | null;
+  // Progress of a download / save of THIS video → shows an in-player ring.
+  // `keeping`: it's being saved out of the stream you're watching.
+  downloadProgress?: { bytes: number; total: number; keeping?: boolean } | null;
   // Settings-driven behaviour
   resumeEnabled?: boolean;   // resume from last position (default true)
   defaultVolume?: number;    // starting volume 0–1 (default 1)
@@ -420,9 +422,18 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({
   /** The file's chapters — seek-bar preview titles and the gaps in the bar. */
   const [chapters, setChapters] = useState<MpvState['chapters']>([]);
   const [showStats, setShowStats] = useState(false);
+  /** The last screenshot's outcome — the top-center pill ("Saved" / why not). */
+  const [shotNote, setShotNote] = useState<{ ok: boolean; file?: string; msg?: string } | null>(null);
+  /** Bumped per capture to replay the camera flash. */
+  const [shotFlash, setShotFlash] = useState(0);
+  const shotNoteTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const shotBusyRef = useRef(false);
+  /** A volume pill is on screen at the top — the "Save image" pill steps aside. */
+  const [topPillBusy, setTopPillBusy] = useState(false);
   /** Right-click menu position (relative to the player), or null when closed. */
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number } | null>(null);
   const statsKey = useShortcutKey('stats');
+  const screenshotKey = useShortcutKey('screenshot');
   const loopKey = useShortcutKey('loop');
   /** Second subtitle line (Settings › Audio & subtitles), null when none. */
   const [secondarySubId, setSecondarySubId] = useState<number | null>(null);
@@ -555,7 +566,8 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({
     const adapter: EngineAdapter = {
       play() { mpvSetPaused(false).catch(report('play')); },
       pause() { mpvSetPaused(true).catch(report('pause')); },
-      get paused() { return mpvStateRef.current.paused; },
+      // A play/pause asked for a moment ago counts before mpv has echoed it.
+      get paused() { return mpvPausedNow(); },
       get currentTime() { return mpvStateRef.current.currentTime; },
       set currentTime(t: number) { mpvSeekAbsolute(t).catch(report('seek')); },
       get duration() { return mpvStateRef.current.duration; },
@@ -941,27 +953,92 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({
     };
   }, [isPlaying]);
 
+  /**
+   * Play ⇄ pause. Decided by mpv itself — it's asked what it's doing right now,
+   * told the opposite, and asked again — and the overlay shows what actually
+   * happened. Deciding from the last echoed state is what let a pause flash on
+   * screen while the video carried on: the echo lags, and can be stale.
+   */
   const togglePlay = useCallback(() => {
     if (!videoRef.current) return;
-    
+
     // Ensure container is focused so keyboard shortcuts keep working
     containerRef.current?.focus();
 
-    if (videoRef.current.paused) {
-      videoRef.current.play();
-      setIsPlaying(true);
-      onPlayStateChange?.(true);
-      triggerOverlay('play');
-    } else {
-      videoRef.current.pause();
-      setIsPlaying(false);
-      onPlayStateChange?.(false);
-      triggerOverlay('pause');
-      // Keep controls visible when paused
-      setShowControls(true);
-      if (controlsTimeoutRef.current) clearTimeout(controlsTimeoutRef.current);
+    mpvTogglePause().then((paused) => {
+      setIsPlaying(!paused);
+      onPlayStateChangeRef.current?.(!paused);
+      triggerOverlay(paused ? 'pause' : 'play');
+      if (paused) {
+        // Keep controls visible when paused
+        setShowControls(true);
+        if (controlsTimeoutRef.current) clearTimeout(controlsTimeoutRef.current);
+      }
+    }).catch((e) => console.error('[mpv] play/pause failed:', e));
+  }, [triggerOverlay]);
+
+  /** What's on screen can be saved as a picture: a video (not audio) that is open. */
+  const canScreenshot = !!path && !isAudio && !hasError;
+
+  /**
+   * Save the frame on screen as a PNG — lossless, at the video's own resolution
+   * (not the window's), so zooming into it shows every pixel the video has.
+   * mpv writes the file itself from the decoded frame; 10-bit sources keep their
+   * depth (16-bit PNG) and the colour space is tagged. Subtitles are included
+   * when they're showing. Goes to Settings › Screenshots' folder, else the
+   * download folder; a second shot never overwrites the first.
+   */
+  const takeScreenshot = useCallback(async () => {
+    if (!canScreenshot || shotBusyRef.current) return;
+    shotBusyRef.current = true;
+    const show = (note: NonNullable<typeof shotNote>) => {
+      setShotNote(note);
+      if (shotNoteTimerRef.current) clearTimeout(shotNoteTimerRef.current);
+      shotNoteTimerRef.current = setTimeout(() => setShotNote(null), note.ok ? 3500 : 4500);
+    };
+    try {
+      const listed = playlistInfo?.[currentPlaylistIndex ?? 0]?.name;
+      const fromPath = (path ?? '').split(/[\\/]/).pop() ?? '';
+      let base = listed || fromPath;
+      try { base = decodeURIComponent(base); } catch { /* keep it as is */ }
+      base = base.replace(/\.[a-z0-9]{1,5}$/i, '') || 'Screenshot';
+      const t = Math.max(0, Math.floor(mpvStateRef.current.currentTime || 0));
+      const h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60), sec = t % 60;
+      const stamp = h > 0
+        ? `${h}-${String(m).padStart(2, '0')}-${String(sec).padStart(2, '0')}`
+        : `${m}-${String(sec).padStart(2, '0')}`;
+      const { screenshotPath, downloadPath } = settingsStore.get();
+      const { invoke } = await import('@tauri-apps/api/core');
+      const file = await invoke<string>('screenshot_path', {
+        dir: screenshotPath || downloadPath || null,
+        name: `${base} ${stamp}`,
+      });
+      await mpvScreenshot(file, subtitlesEnabled && subId !== null);
+      setShotFlash(n => n + 1);
+      show({ ok: true, file });
+    } catch (e) {
+      const msg = String((e as any)?.message ?? e);
+      console.error('[screenshot] failed:', msg);
+      show({ ok: false, msg });
+    } finally {
+      shotBusyRef.current = false;
     }
-  }, [onPlayStateChange, triggerOverlay]);
+  }, [canScreenshot, path, playlistInfo, currentPlaylistIndex, subtitlesEnabled, subId]);
+  const takeScreenshotRef = useRef(takeScreenshot);
+  useEffect(() => { takeScreenshotRef.current = takeScreenshot; }, [takeScreenshot]);
+  useEffect(() => () => { if (shotNoteTimerRef.current) clearTimeout(shotNoteTimerRef.current); }, []);
+
+  // A volume pill shares the top-center spot; keep "Save image" out of its way
+  // for as long as it shows (ActionOverlay holds it ~800ms).
+  useEffect(() => {
+    if (overlayState.action !== 'volume-up' && overlayState.action !== 'volume-down') return;
+    setTopPillBusy(true);
+    const t = setTimeout(() => setTopPillBusy(false), 900);
+    return () => clearTimeout(t);
+  }, [overlayState.id, overlayState.action]);
+
+  // A new file starts with a clean slate.
+  useEffect(() => { setShotNote(null); }, [path]);
 
   const handleVolumeChange = useCallback((newVolume: number, showOverlay = true, showControls = true) => {
     if (!videoRef.current) return;
@@ -1465,6 +1542,9 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({
         case 'stats':
           if (!isPip) setShowStats(v => !v);
           break;
+        case 'screenshot':
+          takeScreenshotRef.current();
+          break;
         default:
           if (e.key === 'Escape') {
             // Tauri window fullscreen doesn't auto-exit on Esc like DOM fullscreen.
@@ -1504,20 +1584,8 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({
           }
           setShowSpeedOverlay(false);
         } else {
-          // Was a tap, not a hold - toggle play/pause directly
-          if (videoRef.current) {
-            if (videoRef.current.paused) {
-              videoRef.current.play();
-              setIsPlaying(true);
-              onPlayStateChange?.(true);
-              triggerOverlay('play');
-            } else {
-              videoRef.current.pause();
-              setIsPlaying(false);
-              onPlayStateChange?.(false);
-              triggerOverlay('pause');
-            }
-          }
+          // Was a tap, not a hold — the same toggle as the K key and a click.
+          togglePlay();
         }
       }
     };
@@ -1737,6 +1805,53 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({
           its way (PipOverlay hides itself on the same signal). */}
       <ActionOverlay overlayState={overlayState} compact={isPip} />
 
+      {/* Camera flash — a short white blink so a capture is felt, not just read. */}
+      {shotFlash > 0 && !isPip && (
+        <div key={shotFlash} className="absolute inset-0 z-40 bg-white pointer-events-none animate-shot-flash" />
+      )}
+
+      {/* Top center: the screenshot's outcome, or — while paused, if Settings ›
+          Screenshots asks for it — a "Save image" button for the paused frame. */}
+      {!isPip && (shotNote ? (
+        <div className="absolute left-1/2 -translate-x-1/2 top-3 sm:top-4 z-50 pointer-events-auto"><div className="animate-fade-in">
+          <div className={`flex items-center gap-2 bg-black/80 text-white text-xs sm:text-sm font-medium rounded-full pl-3 pr-1.5 py-1.5 shadow-lg border ${shotNote.ok ? 'border-white/10' : 'border-red-500/40'}`}>
+            {shotNote.ok ? <Check size={15} className="text-green-400 shrink-0" /> : <AlertCircle size={15} className="text-red-400 shrink-0" />}
+            <span className="max-w-[46vw] truncate" title={shotNote.ok ? shotNote.file : shotNote.msg}>
+              {shotNote.ok ? 'Image saved' : `Couldn’t save the image — ${shotNote.msg}`}
+            </span>
+            {shotNote.ok && (
+              <button
+                onClick={async () => {
+                  try { const { revealItemInDir } = await import('@tauri-apps/plugin-opener'); if (shotNote.file) await revealItemInDir(shotNote.file); } catch { /* folder gone */ }
+                  containerRef.current?.focus();
+                }}
+                className="rounded-full bg-white/10 hover:bg-white/20 px-2.5 py-0.5 text-[11px] sm:text-xs transition-colors"
+              >
+                Show in folder
+              </button>
+            )}
+            <button onClick={() => setShotNote(null)} className="p-1 rounded-full text-white/60 hover:text-white hover:bg-white/10" aria-label="Dismiss">
+              <X size={13} />
+            </button>
+          </div>
+        </div></div>
+      ) : displaySettings.saveImageOnPause && canScreenshot && !isPlaying && duration > 0
+          && !showSpeedOverlay && !topPillBusy && contextMenu == null && (
+        <div className="absolute left-1/2 -translate-x-1/2 top-3 sm:top-4 z-50 pointer-events-auto"><div className="animate-fade-in">
+          <button
+            onClick={() => { takeScreenshot(); containerRef.current?.focus(); }}
+            className="flex items-center gap-2 bg-black/75 hover:bg-black/90 text-white text-xs sm:text-sm font-medium rounded-full px-3.5 sm:px-4 py-1.5 sm:py-2 shadow-lg border border-white/10 transition-colors active:scale-95"
+            title={withKey('Save this frame as a lossless PNG', screenshotKey)}
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" className="w-4 h-4 shrink-0" aria-hidden="true">
+              <path d="M4 8a2 2 0 0 1 2-2h1.6a1 1 0 0 0 .8-.4l1.2-1.6a1 1 0 0 1 .8-.4h3.2a1 1 0 0 1 .8.4l1.2 1.6a1 1 0 0 0 .8.4H18a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2Z" />
+              <circle cx="12" cy="12.5" r="3.5" />
+            </svg>
+            Save image
+          </button>
+        </div></div>
+      ))}
+
       {/* Resume prompt (MX Player–style): video already continues from where it
           was left; this lets the user jump back to the start. Auto-hides after 5s. */}
       {resumeFrom !== null && !isPip && (
@@ -1831,6 +1946,7 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({
         showQueue={showQueue}
         onDownload={onDownloadCurrent}
         onShowInfo={onShowInfo}
+        onScreenshot={canScreenshot ? takeScreenshot : undefined}
         statsOpen={showStats}
         onToggleStats={() => setShowStats(v => !v)}
         statsKey={statsKey}
@@ -1857,6 +1973,8 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({
           onToggleFullscreen={toggleFullscreen}
           onTogglePip={togglePip}
           onShowInfo={onShowInfo}
+          onScreenshot={canScreenshot ? takeScreenshot : undefined}
+          screenshotKey={screenshotKey}
           discTitles={disc?.titles}
           discTitle={discTitle ?? disc?.titles[0]?.playlist}
           onPickDiscTitle={pickDiscTitle}
@@ -1889,7 +2007,9 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 strokeDasharray={circ} strokeDashoffset={circ * (1 - pct / 100)} style={{ transition: 'stroke-dashoffset 0.3s' }} />
             </svg>
             <span className="text-white text-[11px] font-medium whitespace-nowrap">
-              {downloadProgress.total ? `Downloading ${pct}%` : 'Downloading…'}
+              {downloadProgress.keeping
+                ? (downloadProgress.total ? `Saving ${pct}%` : 'Saving…')
+                : (downloadProgress.total ? `Downloading ${pct}%` : 'Downloading…')}
             </span>
           </div>
         );

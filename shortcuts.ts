@@ -13,7 +13,7 @@ import { useSettings, settingsStore } from './settings';
 export type ShortcutAction =
   | 'playPause' | 'forward5' | 'back5' | 'back10' | 'volumeUp' | 'volumeDown' | 'mute'
   | 'loop' | 'fullscreen' | 'pip' | 'queue' | 'next' | 'prev' | 'subtitles'
-  | 'faster' | 'slower' | 'stats';
+  | 'faster' | 'slower' | 'stats' | 'screenshot';
 
 export const SHORTCUTS: { id: ShortcutAction; label: string; key: string }[] = [
   { id: 'playPause', label: 'Play / pause', key: 'K' },
@@ -33,6 +33,7 @@ export const SHORTCUTS: { id: ShortcutAction; label: string; key: string }[] = [
   { id: 'next', label: 'Next video', key: 'N' },
   { id: 'prev', label: 'Previous video', key: 'B' },
   { id: 'stats', label: 'Stats for nerds', key: 'I' },
+  { id: 'screenshot', label: 'Save the frame as an image', key: 'S' },
 ];
 
 /** Shown in Settings, but not rebindable. */
@@ -71,7 +72,14 @@ export function comboOf(e: Pick<KeyboardEvent, 'key' | 'ctrlKey' | 'altKey' | 's
 }
 
 export function bindingsOf(custom: Partial<Record<ShortcutAction, string>> | undefined): Record<ShortcutAction, string> {
-  return { ...DEFAULTS, ...custom };
+  const merged = { ...DEFAULTS, ...custom };
+  // A key the user gave to one action stays theirs even when a later version
+  // adds a new action whose default is that same key.
+  const taken = new Set(Object.values(custom ?? {}).filter(Boolean));
+  (Object.keys(DEFAULTS) as ShortcutAction[]).forEach(id => {
+    if (!(custom && id in custom) && taken.has(merged[id])) merged[id] = '';
+  });
+  return merged;
 }
 
 /**

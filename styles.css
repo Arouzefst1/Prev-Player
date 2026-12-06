@@ -224,6 +224,16 @@ html, body {
   animation: fadeIn 0.2s ease-out;
 }
 
+/* Screenshot "camera flash" — a quick white blink over the picture. */
+@keyframes shot-flash {
+  from { opacity: 0.35; }
+  to { opacity: 0; }
+}
+
+.animate-shot-flash {
+  animation: shot-flash 0.28s ease-out forwards;
+}
+
 @keyframes scaleX {
   from { transform: scaleX(0); }
   to { transform: scaleX(1); }

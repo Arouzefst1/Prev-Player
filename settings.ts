@@ -74,6 +74,10 @@ export interface AppSettings {
   subtitlesOnSkipBack: boolean;
   /** Open Blu-ray and DVD ISOs and BDMV / VIDEO_TS folders as discs. */
   discPlayback: boolean;
+  /** Show a "Save image" button at the top of the picture while paused. */
+  saveImageOnPause: boolean;
+  /** Folder screenshots are saved to (null → the download folder). */
+  screenshotPath: string | null;
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -101,6 +105,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   secondSubtitleLanguage: '',
   subtitlesOnSkipBack: false,
   discPlayback: false,
+  saveImageOnPause: false,
+  screenshotPath: null,
 };
 
 const STORAGE_SETTINGS = 'prevplayer_settings';

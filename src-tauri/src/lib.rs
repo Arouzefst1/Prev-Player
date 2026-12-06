@@ -8,6 +8,7 @@ mod display;
 mod engine;
 mod firewall;
 mod frames;
+mod screenshot;
 mod share;
 mod updater;
 
@@ -132,6 +133,7 @@ pub fn run() {
             frames::frames_grab,
             frames::frames_storyboard,
             frames::frames_release,
+            screenshot::screenshot_path,
             updater::update_check,
             updater::update_pending,
             updater::update_install
