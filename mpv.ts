@@ -11,10 +11,76 @@
 // ===========================================================================
 
 import {
-  init, destroy, command, setProperty, getProperty, listenEvents,
+  init, destroy, command as pluginCommand, listenEvents,
   type MpvConfig,
 } from 'tauri-plugin-mpv-api';
 import { dynamicMetadataOf, type RawMedia } from './media';
+
+// ---------------------------------------------------------------------------
+// Getting a command to mpv at all.
+//
+// tauri-plugin-mpv opens a NEW named-pipe connection for every command. mpv
+// keeps exactly one pipe instance listening and makes the next one only after
+// a client has connected — so a command that arrives in that gap fails with
+// "All pipe instances are busy" before mpv ever sees it. The plugin doesn't
+// retry, and the caller only saw a rejected promise.
+//
+// That is how "pause" got lost: the overlay flashed, the controls flipped to
+// paused, and the very next time-pos tick flipped them back because mpv had
+// never been told. Two commands in flight at once is enough to hit it (the
+// bundled mpv dropped up to 6 pauses in 20 with only four other requests
+// running), and Stats for nerds alone sends dozens per second.
+//
+// A connection that never opened never delivered anything, so it is always
+// safe to try again; the gap closes within milliseconds. A reply lost after
+// sending is retried only for requests that are safe to repeat.
+// ---------------------------------------------------------------------------
+
+const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
+
+const errorText = (e: unknown) => String((e as any)?.message ?? e);
+
+/** The pipe never opened, so mpv never saw the request. */
+function notDelivered(e: unknown): boolean {
+  return /Failed to open named pipe|pipe instances are busy|os error 231|Failed to connect to Unix socket/i.test(errorText(e));
+}
+
+/** Sent, but the answer was lost — mpv may or may not have acted on it. */
+function replyLost(e: unknown): boolean {
+  return /Failed to (write|flush|read)|stream closed before receiving|Timeout: Did not receive/i.test(errorText(e));
+}
+
+const IPC_RETRY_MS = [10, 20, 35, 60, 100, 160, 250];
+
+async function deliver<T>(send: () => Promise<T>, repeatable: boolean): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await send();
+    } catch (e) {
+      const again = notDelivered(e) || (repeatable && replyLost(e));
+      if (!again || attempt >= IPC_RETRY_MS.length) throw e;
+      await sleep(IPC_RETRY_MS[attempt]);
+    }
+  }
+}
+
+/** Commands that do the same thing however many times they run. */
+const REPEATABLE = new Set(['loadfile', 'stop', 'screenshot-to-file', 'get_property', 'set_property']);
+
+function command(name: string, args: unknown[] = []): Promise<any> {
+  // A relative seek or a `cycle` run twice is not the same as once; an
+  // absolute seek ('absolute', 'absolute+exact', 'absolute+keyframes') is.
+  const repeatable = REPEATABLE.has(name) || (name === 'seek' && String(args[1] ?? '').startsWith('absolute'));
+  return deliver(() => pluginCommand(name, args), repeatable);
+}
+
+function setProperty(name: string, value: unknown): Promise<void> {
+  return deliver(() => pluginCommand('set_property', [name, value]).then(() => {}), true);
+}
+
+function getProperty<T = any>(name: string): Promise<T> {
+  return deliver(() => pluginCommand('get_property', [name]) as Promise<T>, true);
+}
 
 export interface MpvTrack {
   id: number;
@@ -362,7 +428,10 @@ export function initMpv(mpvPath?: string): Promise<boolean> {
       // Between loadfile and its start-file, file reports are the old file's.
       if (pending && !pending.started && !PLAYER_PROPS.has(name)) return;
       switch (name) {
-        case 'pause':        state.paused = !!data; break;
+        case 'pause':
+          state.paused = !!data;
+          holdPause(state.paused);
+          break;
         case 'time-pos':     if (typeof data === 'number') state.currentTime = data; break;
         case 'duration':     if (typeof data === 'number') state.duration = data; break;
         case 'volume':       if (typeof data === 'number') state.volume = Math.max(0, Math.min(1, data / 100)); break;
@@ -528,6 +597,9 @@ export async function mpvLoad(path: string, startSeconds = 0, disc?: DiscSource)
     throw e;
   }
   if (pending?.gen === gen && typeof reply?.playlist_entry_id === 'number') pending.entry = reply.playlist_entry_id;
+  // A new file starts playing; a pause asked for on the previous one must not
+  // be "defended" against this.
+  pauseWanted = null;
   await setProperty('pause', false);
   const timedOut = new Promise<void>(r => setTimeout(r, OPEN_TIMEOUT_MS));
   await Promise.race([opened, timedOut]);
@@ -620,7 +692,17 @@ export async function mpvSetSecondarySubtitle(id: number | null): Promise<void> 
  */
 export async function mpvGetProperties(names: readonly string[]): Promise<Record<string, any>> {
   if (!initialized) return {};
-  const values = await Promise.all(names.map(n => getProperty<any>(n).catch(() => undefined)));
+  // A few at a time, not all at once: every request is its own pipe
+  // connection, and a burst of forty is exactly what crowds out a pause.
+  const values: any[] = new Array(names.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < names.length) {
+      const i = next++;
+      values[i] = await getProperty<any>(names[i]).catch(() => undefined);
+    }
+  };
+  await Promise.all([worker(), worker(), worker()]);
   return Object.fromEntries(names.map((n, i) => [n, values[i]]));
 }
 
@@ -673,14 +755,115 @@ export async function mpvGetDuration(): Promise<number> {
   } catch { return 0; }
 }
 
-export async function mpvSetPaused(paused: boolean): Promise<void> {
-  if (!(await ready())) return;
-  await setProperty('pause', paused);
+// ---------------------------------------------------------------------------
+// Pause and play, made to stick.
+//
+// Three things used to make a pause not happen:
+//  - the command never reached mpv (see `deliver` at the top);
+//  - the toggle decided from the last state mpv ECHOED, which lags a press and
+//    can be stale, so it could send "play" to a video that was playing;
+//  - two presses in quick succession both read the same echo.
+// So a toggle asks mpv what it is doing right now, sets the opposite, and reads
+// it back; presses run one after another; and for a moment afterwards, if the
+// player flips back on its own, the user's choice is put back.
+// ---------------------------------------------------------------------------
+
+/** What the user last asked for, and when — defended for PAUSE_HOLD_MS. */
+let pauseWanted: { paused: boolean; at: number; reasserts: number } | null = null;
+const PAUSE_HOLD_MS = 1500;
+/** Presses are applied in order, each seeing the result of the one before. */
+let pauseChain: Promise<unknown> = Promise.resolve();
+
+/** An echo that contradicts a fresh request: put the request back (twice at most). */
+function holdPause(observed: boolean): void {
+  const want = pauseWanted;
+  if (!want || Date.now() - want.at > PAUSE_HOLD_MS) return;
+  if (observed === want.paused || state.ended) return;
+  if (want.reasserts >= 2) return;
+  want.reasserts += 1;
+  console.warn(`[mpv] pause flipped back to ${observed} right after asking for ${want.paused} — asking again`);
+  setProperty('pause', want.paused).catch(() => {});
 }
 
-export async function mpvTogglePause(): Promise<void> {
-  if (!(await ready())) return;
-  await command('cycle', ['pause']);
+/** mpv's pause state right now, asked directly rather than taken from the echo. */
+async function readPaused(): Promise<boolean> {
+  return !!(await getProperty<boolean>('pause'));
+}
+
+/** Set pause, confirm it took, and return what mpv actually ended up in. */
+async function applyPause(paused: boolean): Promise<boolean> {
+  pauseWanted = { paused, at: Date.now(), reasserts: 0 };
+  let actual = paused;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    await setProperty('pause', paused);
+    try {
+      actual = await readPaused();
+    } catch {
+      return paused; // the set went through; we just can't double-check
+    }
+    if (actual === paused) break;
+    // At the end of a file mpv re-pauses on its own (keep-open) — that one is
+    // real, and no amount of asking changes it.
+    if (state.ended && !paused) break;
+    await sleep(40 * (attempt + 1));
+  }
+  // The echo can trail the truth (or, if mpv's event pipe hiccuped, never come);
+  // the controls follow what we just read.
+  if (state.paused !== actual) {
+    state.paused = actual;
+    emit();
+  }
+  return actual;
+}
+
+function chained<T>(job: () => Promise<T>): Promise<T> {
+  const run = pauseChain.then(job, job);
+  pauseChain = run.catch(() => {});
+  return run;
+}
+
+/** Pause or play. Resolves with whether mpv is paused afterwards. */
+export function mpvSetPaused(paused: boolean): Promise<boolean> {
+  return chained(async () => {
+    if (!(await ready())) return true;
+    return applyPause(paused);
+  });
+}
+
+/** Flip play/pause from what mpv is really doing. Resolves with the new paused state. */
+export function mpvTogglePause(): Promise<boolean> {
+  return chained(async () => {
+    if (!(await ready())) return true;
+    let now: boolean;
+    try {
+      now = await readPaused();
+    } catch {
+      const want = pauseWanted && Date.now() - pauseWanted.at < PAUSE_HOLD_MS ? pauseWanted.paused : null;
+      now = want ?? state.paused;
+    }
+    return applyPause(!now);
+  });
+}
+
+/** Paused, as far as anyone should act on it: a fresh request beats a lagging echo. */
+export function mpvPausedNow(): boolean {
+  if (pauseWanted && Date.now() - pauseWanted.at < PAUSE_HOLD_MS) return pauseWanted.paused;
+  return state.paused;
+}
+
+/**
+ * Save the frame on screen as a lossless PNG at the video's own resolution —
+ * every pixel the decoder produced, not the window's scaled copy — with the
+ * subtitles that are showing, if asked. 10/12-bit sources keep their depth
+ * (16-bit PNG). Resolves once the file is written.
+ */
+export async function mpvScreenshot(file: string, withSubtitles: boolean): Promise<void> {
+  if (!(await ready())) throw new Error('the player isn’t running');
+  // Set every time: a user mpv.conf could have changed them, and they cost nothing.
+  await setProperty('screenshot-format', 'png').catch(() => {});
+  await setProperty('screenshot-high-bit-depth', true).catch(() => {});
+  await setProperty('screenshot-tag-colorspace', true).catch(() => {});
+  await command('screenshot-to-file', [file, withSubtitles ? 'subtitles' : 'video']);
 }
 
 /** Seek to an absolute time (seconds). */
@@ -730,6 +913,7 @@ export async function mpvSetSubtitleVisible(visible: boolean): Promise<void> {
 
 export async function mpvStop(): Promise<void> {
   cancelAudioRecovery();
+  pauseWanted = null;
   if (!initialized) return; // never start mpv just to stop it
   await command('stop');
 }

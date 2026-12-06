@@ -1,5 +1,5 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { Repeat, Repeat1, Activity, PictureInPicture2, Maximize, Minimize, Info, Check, Disc3 } from 'lucide-react';
+import { Repeat, Repeat1, Activity, PictureInPicture2, Maximize, Minimize, Info, Check, Disc3, Camera } from 'lucide-react';
 import type { LoopMode } from './LoopButton';
 import type { DiscTitle } from '../disc';
 
@@ -26,6 +26,9 @@ interface Props {
   onToggleFullscreen: () => void;
   onTogglePip: () => void;
   onShowInfo?: () => void;
+  /** Save the frame on screen as a PNG; absent when there's no picture. */
+  onScreenshot?: () => void;
+  screenshotKey?: string;
   /** A Blu-ray folder's titles, longest (the film) first. */
   discTitles?: DiscTitle[];
   discTitle?: number;
@@ -55,7 +58,7 @@ const Item: React.FC<{
 
 const PlayerContextMenu: React.FC<Props> = ({
   x, y, loopMode, hasQueue, onLoop, statsOpen, onToggleStats, statsKey, loopKey,
-  isFullscreen, onToggleFullscreen, onTogglePip, onShowInfo, discTitles, discTitle, onPickDiscTitle, onClose,
+  isFullscreen, onToggleFullscreen, onTogglePip, onShowInfo, onScreenshot, screenshotKey, discTitles, discTitle, onPickDiscTitle, onClose,
 }) => {
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState({ left: x, top: y });
@@ -122,6 +125,7 @@ const PlayerContextMenu: React.FC<Props> = ({
         label={isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
         onClick={pick(onToggleFullscreen)}
       />
+      {onScreenshot && <Item icon={<Camera size={16} />} label="Save frame as image" hint={screenshotKey} onClick={pick(onScreenshot)} />}
       {onShowInfo && <Item icon={<Info size={16} />} label="Properties" onClick={pick(onShowInfo)} />}
       {discTitles && discTitles.length > 1 && onPickDiscTitle && (
         <>

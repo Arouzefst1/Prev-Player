@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import {
   X, Settings as SettingsIcon, FolderOpen, RotateCcw,
-  SlidersHorizontal, Play, PictureInPicture2, Download, RefreshCw, Tv, Check, Minus, Keyboard, Languages,
+  SlidersHorizontal, Play, PictureInPicture2, Download, RefreshCw, Tv, Check, Minus, Keyboard, Languages, Camera,
 } from 'lucide-react';
 import { AppSettings } from '../settings';
 import * as engine from '../engine';
@@ -10,6 +10,7 @@ import { capabilitiesFrom, type DisplayHdr } from '../media';
 import { currentDisplayHdr } from '../display';
 import ShortcutsEditor from './ShortcutsEditor';
 import { LANGUAGE_CODES, languageName, preferredLanguage } from '../tracks';
+import { useShortcutKey } from '../shortcuts';
 
 interface SettingsModalProps {
   open: boolean;
@@ -24,9 +25,9 @@ interface SettingsModalProps {
   onCheckUpdates?: () => void;
 }
 
-type SectionId = 'general' | 'playback' | 'av' | 'tracks' | 'keys' | 'pip' | 'downloads';
+type SectionId = 'general' | 'playback' | 'av' | 'tracks' | 'keys' | 'pip' | 'screenshots' | 'downloads';
 
-const SECTION_ORDER: SectionId[] = ['general', 'playback', 'av', 'tracks', 'keys', 'pip', 'downloads'];
+const SECTION_ORDER: SectionId[] = ['general', 'playback', 'av', 'tracks', 'keys', 'pip', 'screenshots', 'downloads'];
 
 const SECTION_META: Record<SectionId, { title: string; desc: string; Icon: React.ElementType }> = {
   general:   { title: 'General',            desc: 'Library layout and what happens when you add videos', Icon: SlidersHorizontal },
@@ -35,6 +36,7 @@ const SECTION_META: Record<SectionId, { title: string; desc: string; Icon: React
   tracks:    { title: 'Audio & subtitles',  desc: 'Pick and remember tracks, forced and second subtitles', Icon: Languages },
   keys:      { title: 'Keyboard shortcuts', desc: 'Change the keys that control the player',             Icon: Keyboard },
   pip:       { title: 'Picture-in-Picture', desc: 'Behaviour and geometry of the floating mini player',  Icon: PictureInPicture2 },
+  screenshots: { title: 'Screenshots',     desc: 'Save the frame on screen as a lossless image, and where it goes', Icon: Camera },
   downloads: { title: 'Downloads & updates', desc: 'Where files land and when to look for new versions', Icon: Download },
 };
 
@@ -126,8 +128,9 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
 }) => {
   // Everything starts collapsed so the modal opens as a clean list of topics.
   const [openSections, setOpenSections] = useState<Record<SectionId, boolean>>({
-    general: false, playback: false, av: false, tracks: false, keys: false, pip: false, downloads: false,
+    general: false, playback: false, av: false, tracks: false, keys: false, pip: false, screenshots: false, downloads: false,
   });
+  const screenshotKey = useShortcutKey('screenshot');
 
   // Picture & sound: the screen's HDR state (asked of Windows) and what the
   // bundled mpv can decode (recorded the last time it ran).
@@ -155,7 +158,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
   const allOpen = SECTION_ORDER.every(id => openSections[id]);
   const toggleAll = () => {
     const next = !allOpen;
-    setOpenSections({ general: next, playback: next, av: next, tracks: next, keys: next, pip: next, downloads: next });
+    setOpenSections({ general: next, playback: next, av: next, tracks: next, keys: next, pip: next, screenshots: next, downloads: next });
   };
   const toggle = (id: SectionId) => setOpenSections(s => ({ ...s, [id]: !s[id] }));
 
@@ -169,6 +172,19 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
   };
 
   const downloadLabel = settings.downloadPath || 'Downloads / PREV Player (default)';
+
+  // Pick a folder for screenshots. Cancelling leaves the current choice alone.
+  const chooseScreenshotFolder = async () => {
+    try {
+      const { open: openDialog } = await import('@tauri-apps/plugin-dialog');
+      const dir = await openDialog({
+        directory: true, multiple: false, title: 'Choose where screenshots are saved',
+        defaultPath: settings.screenshotPath || settings.downloadPath || undefined,
+      });
+      if (dir && typeof dir === 'string') onChange({ screenshotPath: dir });
+    } catch {}
+  };
+  const shotsToCustom = !!settings.screenshotPath;
   const languageOptions = LANGUAGE_CODES.map(c => [c, languageName(c)] as const).sort((a, b) => a[1].localeCompare(b[1]));
 
   return (
@@ -413,6 +429,69 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
             <Row title="Scroll to change volume" desc="Let the mouse wheel change volume in the mini player. Off by default — it floats over other windows, so a scroll aimed past it would move the volume. (At full size the wheel always works.)">
               <Toggle checked={settings.pipScrollVolume} onChange={(v) => onChange({ pipScrollVolume: v })} />
             </Row>
+          </Section>
+
+          {/* Screenshots */}
+          <Section id="screenshots" open={openSections.screenshots} onToggle={() => toggle('screenshots')}>
+            <Row
+              title="Show “Save image” when paused"
+              desc={`Pausing a video puts a Save image button at the top of the picture, to keep that frame in one click. The camera button in the control bar${screenshotKey ? ` and the ${screenshotKey} key` : ''} always work, on or off.`}
+            >
+              <Toggle checked={settings.saveImageOnPause} onChange={(v) => onChange({ saveImageOnPause: v })} />
+            </Row>
+            <div className="py-3">
+              <div className="text-sm font-medium text-white">Save screenshots to</div>
+              <div className="text-xs text-neutral-500 mt-0.5 leading-snug">
+                Saved as PNG — lossless, at the video’s own resolution rather than the window’s, so zooming in stays sharp. Subtitles are included when they’re showing.
+              </div>
+              <div className="grid grid-cols-2 gap-2 mt-2" role="radiogroup" aria-label="Save screenshots to">
+                <button
+                  role="radio"
+                  aria-checked={!shotsToCustom}
+                  onClick={() => onChange({ screenshotPath: null })}
+                  className={`text-left rounded-lg border px-3 py-2 transition-colors ${!shotsToCustom ? 'border-red-500/70 bg-red-600/10' : 'border-neutral-700 hover:border-neutral-500'}`}
+                >
+                  <div className="flex items-center gap-1.5 text-xs font-medium text-white">
+                    {!shotsToCustom && <Check size={13} className="text-red-400 shrink-0" />}
+                    Download folder
+                  </div>
+                  <div className="text-[11px] text-neutral-500 mt-0.5 truncate" title={downloadLabel}>{downloadLabel}</div>
+                </button>
+                <button
+                  role="radio"
+                  aria-checked={shotsToCustom}
+                  onClick={() => { if (!shotsToCustom) chooseScreenshotFolder(); }}
+                  className={`text-left rounded-lg border px-3 py-2 transition-colors ${shotsToCustom ? 'border-red-500/70 bg-red-600/10' : 'border-neutral-700 hover:border-neutral-500'}`}
+                >
+                  <div className="flex items-center gap-1.5 text-xs font-medium text-white">
+                    {shotsToCustom && <Check size={13} className="text-red-400 shrink-0" />}
+                    A folder I choose
+                  </div>
+                  <div className="text-[11px] text-neutral-500 mt-0.5 truncate">{shotsToCustom ? 'Chosen below' : 'Pick one…'}</div>
+                </button>
+              </div>
+              {shotsToCustom && (
+                <div className="flex items-center gap-2 mt-2">
+                  <div className="flex-1 min-w-0 bg-neutral-900 border border-neutral-700 rounded-lg px-3 py-2 text-xs text-neutral-300 truncate" title={settings.screenshotPath ?? ''}>
+                    {settings.screenshotPath}
+                  </div>
+                  <button
+                    onClick={chooseScreenshotFolder}
+                    className="p-2 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-neutral-200 transition-colors"
+                    title="Choose another folder"
+                  >
+                    <FolderOpen size={16} />
+                  </button>
+                  <button
+                    onClick={() => onChange({ screenshotPath: null })}
+                    className="p-2 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-neutral-400 hover:text-white transition-colors"
+                    title="Use the download folder"
+                  >
+                    <RotateCcw size={16} />
+                  </button>
+                </div>
+              )}
+            </div>
           </Section>
 
           {/* Downloads & updates */}

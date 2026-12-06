@@ -103,6 +103,21 @@ interface DlItem {
 
 const STORAGE_LAST_VIDEO = 'prevplayer_last_video';
 
+/**
+ * The transfer that belongs to this queue item, if any — the one started from
+ * it (same library id) or fetching the very same file of the very same share.
+ *
+ * Never by file name: "Watch online" used to pick up any download row that
+ * happened to share the name — an old one restored from a previous session, a
+ * different share's "episode1.mkv" — and show "Downloading 37%" over a video
+ * that was only being streamed, and hide the button that would keep it.
+ */
+function transferOf(item: PlaylistItem | undefined, downloads: DlItem[]): DlItem | undefined {
+  if (!item) return undefined;
+  return downloads.find(d => d.libId === item.id
+    || (!!item.stream && d.link === item.stream.link && d.index === item.stream.index));
+}
+
 // ---------------------------------------------------------------------------
 // App
 // ---------------------------------------------------------------------------
@@ -989,9 +1004,17 @@ function App() {
   // opened when you actually reach it: opening all of them up front would mean
   // one prefetching buffer per file in the share, which for a season of a show
   // is how you run the machine out of memory doing nothing.
+  //
+  // Keyed on WHICH item needs opening, not on the whole queue: any unrelated
+  // queue update while a session was opening (a download finishing, a reorder)
+  // used to throw the half-open session away and open it again from scratch.
+  const toOpen = playlist[currentIndex];
+  const openKey = toOpen?.stream && !toOpen.path
+    ? `${toOpen.id}|${toOpen.stream.link}|${toOpen.stream.index}`
+    : null;
   useEffect(() => {
     const item = playlist[currentIndex];
-    if (!item?.stream || item.path) return;
+    if (!openKey || !item?.stream || item.path) return;
     let dropped = false;
     (async () => {
       try {
@@ -1012,7 +1035,8 @@ function App() {
       }
     })();
     return () => { dropped = true; };
-  }, [playlist, currentIndex, showToast]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [openKey, showToast]);
 
   /**
    * A transfer landed on disk: into the library, out of "in progress", and any
@@ -1033,7 +1057,16 @@ function App() {
     // you're watching, so swapping the source would reload mpv mid-playback to
     // show you the identical bytes.
     if (!row.streamId) {
-      setPlaylist(prev => prev.map(it => (it.stream && it.name === row.name
+      // Only the item this transfer belongs to — not whatever shares its name.
+      // It takes the transfer's library id, so carry the spot you're at over to
+      // that id and the local copy opens where the stream was.
+      const owns = (it: PlaylistItem) => !!it.stream && transferOf(it, [row]) === row;
+      const cur = playlistRef.current[currentIndexRef.current];
+      if (cur && owns(cur) && cur.id !== row.libId) {
+        const s = getMpvState();
+        if (s.currentTime > 0 && s.duration > 0) saveVideoProgress(row.libId, s.currentTime, s.duration);
+      }
+      setPlaylist(prev => prev.map(it => (owns(it)
         ? { ...it, src: convertFileSrc(dest), path: dest, id: row.libId, stream: undefined }
         : it)));
     }
@@ -1166,6 +1199,11 @@ function App() {
 
   // Transfers outlive the app: the chunk map is on disk, so a download the user
   // quit on comes back as a resumable row instead of silently disappearing.
+  //
+  // It comes back PAUSED. Nothing restarts a transfer on its own at launch, so a
+  // row recorded as "running" when the app closed is not running now — showing
+  // it as downloading left it spinning on "starting…" forever, and made it look
+  // as if whatever you opened next (a "Watch online", say) was downloading.
   useEffect(() => {
     engine.transfers().then(rows => {
       const open = rows.filter(r => r.state !== 'completed' && r.state !== 'cancelled');
@@ -1177,7 +1215,7 @@ function App() {
             id: r.id, libId: genId(), name: r.name, link: r.url, index: 0, dest: r.dest,
             bytes: r.chunksTotal ? Math.round((r.chunksDone / r.chunksTotal) * r.total) : 0,
             total: r.total, speed: 0, eta: null,
-            status: (r.state === 'running' ? 'downloading' : r.state === 'failed' ? 'error' : 'paused') as DlItem['status'],
+            status: (r.state === 'failed' ? 'error' : 'paused') as DlItem['status'],
           })),
         ...prev,
       ]);
@@ -1724,10 +1762,13 @@ function App() {
               videoId={playlist[currentIndex].id}
               src={playlist[currentIndex].src}
               path={playlist[currentIndex].path}
+              // Only while THIS item is really being fetched or kept — a paused,
+              // failed or finished row isn't "downloading".
               downloadProgress={(() => {
-                const cur = playlist[currentIndex];
-                const d = cur && downloads.find(x => x.status !== 'done' && (x.libId === cur.id || x.name === cur.name));
-                return d ? { bytes: d.bytes, total: d.total } : null;
+                const d = transferOf(playlist[currentIndex], downloads);
+                return d && (d.status === 'downloading' || d.status === 'saving')
+                  ? { bytes: d.bytes, total: d.total, keeping: d.status === 'saving' }
+                  : null;
               })()}
               subtitlesSrc={playlist[currentIndex].subtitleSrc}
               autoPlay={shouldAutoPlay}
@@ -1749,7 +1790,8 @@ function App() {
               onDownloadCurrent={(() => {
                 const cur = playlist[currentIndex];
                 if (!cur?.stream) return undefined;
-                if (downloads.some(d => d.name === cur.name && d.status !== 'error')) return undefined;
+                const d = transferOf(cur, downloads);
+                if (d && d.status !== 'error') return undefined;
                 return downloadCurrentStream;
               })()}
               onShowInfo={() => {

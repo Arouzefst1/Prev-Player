@@ -482,6 +482,13 @@ pub async fn engine_download_dir(state: State<'_, EngineState>) -> Result<String
     .await
 }
 
+/// The engine's own default download folder (…/Downloads/PREV Player), if the
+/// engine is up. Not created here.
+pub fn default_download_dir(app: &AppHandle) -> Option<PathBuf> {
+    app.try_state::<EngineState>()
+        .map(|s| s.engine.config().download_dir.clone())
+}
+
 #[tauri::command]
 pub async fn engine_tuning(app: AppHandle) -> Result<Tuning, String> {
     blocking(move || Ok(read_tuning(&app))).await

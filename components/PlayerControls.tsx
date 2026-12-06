@@ -7,6 +7,15 @@ import SeekPreview, { PREVIEW_WIDTH } from './SeekPreview';
 import { useShortcutKeys, withKey } from '../shortcuts';
 import LoopButton, { type LoopMode } from './LoopButton';
 
+/** A camera — the screenshot button. Drawn here so it matches the lucide set's 2px strokes. */
+const CameraIcon: React.FC<{ className?: string }> = ({ className }) => (
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">
+    <path d="M4 8a2 2 0 0 1 2-2h1.6a1 1 0 0 0 .8-.4l1.2-1.6a1 1 0 0 1 .8-.4h3.2a1 1 0 0 1 .8.4l1.2 1.6a1 1 0 0 0 .8.4H18a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2Z" />
+    <circle cx="12" cy="12.5" r="3.5" />
+    <path d="M17 9h.01" />
+  </svg>
+);
+
 interface PlayerControlsProps {
   isPlaying: boolean;
   currentTime: number;
@@ -51,6 +60,8 @@ interface PlayerControlsProps {
   onDownload?: () => void;
   /** Open the Properties panel for whatever is playing. */
   onShowInfo?: () => void;
+  /** Save the current frame as a lossless PNG. Absent for audio / nothing loaded. */
+  onScreenshot?: () => void;
   /** Local file behind the seek-bar preview; undefined for streams (time only). */
   previewPath?: string;
   /** Chapter starts — titles in the preview, gaps in the bar. */
@@ -98,6 +109,7 @@ const PlayerControls: React.FC<PlayerControlsProps> = ({
   showQueue,
   onDownload,
   onShowInfo,
+  onScreenshot,
   previewPath,
   chapters,
   videoAspect,
@@ -444,6 +456,18 @@ const PlayerControls: React.FC<PlayerControlsProps> = ({
                 title={withKey('Subtitles/CC', keys.subtitles)}
             >
                 <Captions size={18} className="sm:w-6 sm:h-6" />
+            </button>
+          )}
+
+          {/* Save the frame on screen as a full-resolution, lossless PNG. */}
+          {onScreenshot && (
+            <button
+              onClick={onScreenshot}
+              className="text-white/70 hover:text-white transition-colors p-1 active:scale-95"
+              title={withKey('Save the frame as an image', keys.screenshot)}
+              aria-label="Take a screenshot"
+            >
+              <CameraIcon className="w-[18px] h-[18px] sm:w-6 sm:h-6" />
             </button>
           )}
 
