@@ -353,6 +353,7 @@ The **private signing key is never committed.** `.gitignore` blocks every `*.key
 
 | Version | What it brought |
 |:---:|---|
+| [**1.6.2**](https://github.com/Arouzefst1/Prev-Player/releases/tag/v1.6.2) | Pause always responds, Watch online just streams, lossless screenshots |
 | [**1.6.1**](https://github.com/Arouzefst1/Prev-Player/releases/tag/v1.6.1) | Switching videos always works, files open instantly, audio thumbnails, a seek bar that keeps up |
 | [**1.6.0**](https://github.com/Arouzefst1/Prev-Player/releases/tag/v1.6.0) | Seek previews, HDR support, stats for nerds, custom shortcuts, right-click menu |
 | [**1.5.3**](https://github.com/Arouzefst1/Prev-Player/releases/tag/v1.5.3) | Resume a playlist where you left it |
